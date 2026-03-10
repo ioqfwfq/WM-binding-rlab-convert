@@ -3,125 +3,84 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-import pandas as pd
+import numpy as np
+import scipy.io
 import yaml
 from dateutil.tz import tzutc
-from pynwb import NWBFile
+from pynwb import NWBFile, TimeSeries
 from pynwb.file import Subject
 
 from rlab_conversion.utils import SESSION_METADATA_FILENAME
 
 
 def _load_metadata_file(metadata_file: Path):
-    """
-    Load the metadata file for the session.
-
-    Parameters
-    ----------
-    metadata_file: Path
-        Path to the metadata file
-
-    Returns
-    -------
-    dict
-        Metadata for the session
-    """
     with metadata_file.open("r") as stream:
-        metadata = yaml.safe_load(stream)
-        return metadata
+        return yaml.safe_load(stream)
 
 
-def _extract_start_time_from_events(events_path: Path) -> datetime:
+def _load_events(events_raw_file: Path):
     """
-    Extract the start time of the session from the events file.
+    Load eventsRaw.mat and return (timestamps_sec, ttl_codes, session_start_datetime).
 
-    Parameters
-    ----------
-    events_path: Path
-        Path to the .nev file containing the events
-
-    Returns
-    -------
-    datetime
-        Start time of the session
+    events array columns:
+      col 0 — Neuralynx timestamp in microseconds
+      col 1 — TTL code
+      col 2 — 1=rising edge, 0=falling edge
     """
-    # Extract the start time from the events file
-    ttls = pd.read_csv(str(events_path), header=None)
-    ttls.rename(columns={0: "timestamps", 1: "event"}, inplace=True)
-    start_time = ttls.loc[ttls["event"] == 1, "timestamps"].values[0]
-    sess_start_datetime = datetime.fromtimestamp(0, tzutc()) + timedelta(
-        microseconds=start_time
-    )
-    print("Session start time is:", sess_start_datetime)
-    return sess_start_datetime
+    mat = scipy.io.loadmat(str(events_raw_file), simplify_cells=True)
+    events = mat["events"]
 
+    timestamps_us = events[:, 0]
+    ttl_codes = events[:, 1].astype(np.int32)
 
-def _safe_handle_optional_path(
-    path: Optional[Path],
-    default_path: Path,
-    error_message_template: str,
-) -> Path:
-    """
-    Safely handle an optional path.
+    def us_to_sec(us):
+        return (datetime.fromtimestamp(0, tzutc()) + timedelta(microseconds=us)).timestamp()
 
-    Parameters
-    ----------
-    path: Optional[Path]
-        Path to handle
-    default_path: Path
-        Default path to use if path is None
-    error_message_template: str
-        Error message template to use if path (or default path) does not exist. Must accept a Path object.
-    """
-    if path is None:
-        path = default_path
-    if not path.exists():
-        raise FileNotFoundError(error_message_template.format(str(path)))
-    return path
+    timestamps_sec = np.array([us_to_sec(us) for us in timestamps_us])
+
+    # Session start = timestamp of first rising edge of TTL 89 (experiment start)
+    rising_mask = events[:, 2] == 1
+    start_candidates = timestamps_us[(ttl_codes == 89) & rising_mask]
+    if len(start_candidates) == 0:
+        # Fall back to first event
+        start_candidates = timestamps_us[rising_mask]
+    start_us = start_candidates[0]
+    session_start_datetime = datetime.fromtimestamp(0, tzutc()) + timedelta(microseconds=int(start_us))
+    print("Session start time:", session_start_datetime)
+
+    return timestamps_sec, ttl_codes, session_start_datetime
 
 
 def make_rlab_nwbfile(
-    session_dir: Path,
-    metadata_path: Optional[Path] = None,
-    events_path: Optional[Path] = None,
+    events_raw_file: Path,
+    metadata_path: Path,
 ) -> NWBFile:
     """
-    Create an NWB file for a session in the Rlab.
+    Create an NWB file shell for a WM binding session.
+
+    Populates:
+      - Top-level metadata (identifier, session_start_time, etc.)
+      - general/subject
+      - acquisition/events  (raw TTL event stream)
 
     Parameters
     ----------
-    metadata_path: Path
-        Path to the metadata file for the session
-    events_path: Path
-        Path to the events file for the session
-
-    Returns
-    -------
-    NWBFile
-        NWB file for the session
+    events_raw_file : Path
+        Path to eventsRaw.mat
+    metadata_path : Path
+        Path to metadata.yml
     """
-    # Points to Nlx events from .csv file
-    events_path = _safe_handle_optional_path(
-        events_path,
-        session_dir / "raw" / "Events.csv",
-        "Events file not found: {}",
-    )
-
-    # points to session-specific metadata from .yml file
-    metadata_path = _safe_handle_optional_path(
-        metadata_path,
-        session_dir / SESSION_METADATA_FILENAME,
-        "Metadata file not found: {}",
-    )
-    session_start_time = _extract_start_time_from_events(events_path)
+    timestamps_sec, ttl_codes, session_start_time = _load_events(events_raw_file)
     metadata = _load_metadata_file(metadata_path)
 
     subject = Subject(
-        subject_id=metadata["subject_id"],
+        subject_id=str(metadata["subject_id"]),
+        age=metadata.get("age", "unknown"),
+        sex=metadata.get("sex", "unknown"),
         species="Homo sapiens",
+        description="Subject metadata",
     )
 
-    # Default file construction for epilepsy subject
     nwbfile = NWBFile(
         session_description=metadata["session_description"],
         identifier=str(uuid4()),
@@ -131,6 +90,20 @@ def make_rlab_nwbfile(
         institution=metadata["institution"],
         session_id=str(metadata["session_id"]),
         subject=subject,
+        notes=metadata.get("notes"),
+        related_publications=metadata.get("related_publications") or None,
+        keywords=metadata.get("keywords") or None,
+        source_script="wm_binding_conversion.py",
+        source_script_file_name="wm_binding_conversion",
     )
+
+    # acquisition/events — raw TTL event stream
+    nwbfile.add_acquisition(TimeSeries(
+        name="events",
+        description="TTL event codes recorded by the Neuralynx system.",
+        data=ttl_codes,
+        timestamps=timestamps_sec,
+        unit="N/A",
+    ))
 
     return nwbfile

@@ -1,0 +1,181 @@
+from pathlib import Path
+from typing import Union
+
+import numpy as np
+import pandas as pd
+import scipy.io
+
+
+def _load_events_mat(events_file: Path) -> np.ndarray:
+    """
+    Load eventsRaw.mat and return the events array.
+
+    The array has shape (N, 3):
+      col 0 — Neuralynx timestamp in microseconds
+      col 1 — TTL code
+      col 2 — 1 = rising edge, 0 = falling edge
+    """
+    mat = scipy.io.loadmat(str(events_file), simplify_cells=True)
+    return mat["events"]
+
+
+def _load_behavior_csv(behavior_file: Path) -> pd.DataFrame:
+    """
+    Load the behavioral CSV file produced by the task script.
+
+    Expected columns (288 trials):
+      trial, rt, acc, key, t_pre_stim, t_delay1, t_delay2,
+      first_cat, second_cat, first_num, second_num,
+      first_pic, second_pic, probe_cat, probe_pic,
+      probe_validity, probe_num, correct_answer, rt_sliding_mean
+    """
+    return pd.read_csv(str(behavior_file))
+
+
+def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
+    """
+    Extract per-trial event timestamps from the raw events array.
+
+    TTL codes per trial (rising edge only):
+      10 → fixation cross onset  (= trial start)
+       1 → encoding image 1 ON
+       2 → encoding image 1 OFF
+       3 → encoding image 2 ON
+       4 → encoding image 2 OFF  (= maintenance onset)
+       5 → probe ON
+       6 → response
+
+    Returns a DataFrame with one row per trial and columns:
+      timestamps_FixationCross, timestamps_Encoding1, timestamps_Encoding1_end,
+      timestamps_Encoding2, timestamps_Encoding2_end,
+      timestamps_Maintenance, timestamps_Probe, timestamps_Response
+    All timestamps are in seconds.
+    """
+    # Keep only rising edges, drop TTL 0 and experiment-level codes (89, 90, 91)
+    rising = events[(events[:, 2] == 1) & (events[:, 1] >= 1) & (events[:, 1] <= 10)]
+
+    timestamps_us = rising[:, 0]
+    codes = rising[:, 1].astype(int)
+
+    # Convert microseconds to seconds (relative to Unix epoch, matching pynwb convention)
+    from datetime import datetime, timedelta
+    from dateutil.tz import tzutc
+
+    def us_to_sec(us):
+        return (datetime.fromtimestamp(0, tzutc()) + timedelta(microseconds=us)).timestamp()
+
+    timestamps_sec = np.array([us_to_sec(us) for us in timestamps_us])
+
+    # Each trial has exactly 7 events in order: 10, 1, 2, 3, 4, 5, 6
+    trial_order = [10, 1, 2, 3, 4, 5, 6]
+    n_per_trial = len(trial_order)
+
+    # Verify the sequence is consistent
+    n_total = len(codes)
+    assert n_total % n_per_trial == 0, (
+        f"Expected events count to be a multiple of {n_per_trial}, got {n_total}"
+    )
+    n_trials = n_total // n_per_trial
+    codes_matrix = codes.reshape(n_trials, n_per_trial)
+    assert (codes_matrix == trial_order).all(), (
+        "TTL sequence does not match expected pattern [10,1,2,3,4,5,6] for all trials."
+    )
+
+    times_matrix = timestamps_sec.reshape(n_trials, n_per_trial)
+
+    return pd.DataFrame({
+        "timestamps_FixationCross":  times_matrix[:, 0],
+        "timestamps_Encoding1":      times_matrix[:, 1],
+        "timestamps_Encoding1_end":  times_matrix[:, 2],
+        "timestamps_Encoding2":      times_matrix[:, 3],
+        "timestamps_Encoding2_end":  times_matrix[:, 4],
+        "timestamps_Maintenance":    times_matrix[:, 4],  # same as Encoding2_end
+        "timestamps_Probe":          times_matrix[:, 5],
+        "timestamps_Response":       times_matrix[:, 6],
+    })
+
+
+class WMBindingBehaviorConverter:
+    """
+    Behavioral data converter for the Working Memory Binding task.
+
+    Reads:
+      - eventsRaw.mat  — Neuralynx TTL events (timestamp_us, ttl_code, on/off)
+      - behavior CSV   — trial-by-trial behavioral data from task script
+
+    Writes intervals/trials to the NWBFile, matching the Kyzar et al. 2024
+    (DANDI #469) column structure.
+    """
+
+    def __init__(
+        self,
+        events_file: Union[str, Path],
+        behavior_file: Union[str, Path],
+    ) -> None:
+        self.events_file = Path(events_file)
+        self.behavior_file = Path(behavior_file)
+
+        assert self.events_file.exists(), f"Events file not found: {self.events_file}"
+        assert self.behavior_file.exists(), f"Behavior file not found: {self.behavior_file}"
+
+    def add_to_nwbfile(self, nwbfile):
+        """
+        Align behavioral data with Neuralynx TTL timestamps and write trials table.
+        """
+        events = _load_events_mat(self.events_file)
+        behavior = _load_behavior_csv(self.behavior_file)
+        timestamps = _extract_trial_timestamps(events)
+
+        assert len(behavior) == len(timestamps), (
+            f"Trial count mismatch: behavior has {len(behavior)} trials, "
+            f"events have {len(timestamps)} trials."
+        )
+
+        # stop_time = next trial's fixation cross (last trial ends at response)
+        start_times = timestamps["timestamps_FixationCross"].values
+        stop_times = np.append(start_times[1:], timestamps["timestamps_Response"].values[-1])
+
+        # Define columns — matching Kyzar et al. 2024 naming where applicable
+        nwbfile.add_trial_column("loads",                  "Memory set size (always 2 for this task)")
+        nwbfile.add_trial_column("loadsEnc1_PicIDs",       "Image ID of encoding stimulus 1")
+        nwbfile.add_trial_column("loadsEnc2_PicIDs",       "Image ID of encoding stimulus 2")
+        nwbfile.add_trial_column("loadsProbe_PicIDs",      "Image ID of the probe stimulus")
+        nwbfile.add_trial_column("timestamps_FixationCross",  "Fixation cross onset (seconds)")
+        nwbfile.add_trial_column("timestamps_Encoding1",      "Encoding stimulus 1 onset (seconds)")
+        nwbfile.add_trial_column("timestamps_Encoding1_end",  "Encoding stimulus 1 offset (seconds)")
+        nwbfile.add_trial_column("timestamps_Encoding2",      "Encoding stimulus 2 onset (seconds)")
+        nwbfile.add_trial_column("timestamps_Encoding2_end",  "Encoding stimulus 2 offset (seconds)")
+        nwbfile.add_trial_column("timestamps_Maintenance",    "Maintenance period onset (seconds)")
+        nwbfile.add_trial_column("timestamps_Probe",          "Probe stimulus onset (seconds)")
+        nwbfile.add_trial_column("timestamps_Response",       "Response onset (seconds)")
+        nwbfile.add_trial_column("response_accuracy",         "1 = correct, 0 = incorrect")
+        nwbfile.add_trial_column("probe_in_out",              "1 = probe was in memory set, 0 = not in set")
+        # Binding-specific columns
+        nwbfile.add_trial_column("first_cat",   "Category of encoding stimulus 1")
+        nwbfile.add_trial_column("second_cat",  "Category of encoding stimulus 2")
+        nwbfile.add_trial_column("probe_cat",   "Category of the probe stimulus")
+
+        for i, (beh_row, ts_row) in enumerate(zip(behavior.itertuples(), timestamps.itertuples())):
+            nwbfile.add_trial(
+                start_time=float(start_times[i]),
+                stop_time=float(stop_times[i]),
+                loads=2,
+                loadsEnc1_PicIDs=int(beh_row.first_pic),
+                loadsEnc2_PicIDs=int(beh_row.second_pic),
+                loadsProbe_PicIDs=int(beh_row.probe_pic),
+                timestamps_FixationCross=float(ts_row.timestamps_FixationCross),
+                timestamps_Encoding1=float(ts_row.timestamps_Encoding1),
+                timestamps_Encoding1_end=float(ts_row.timestamps_Encoding1_end),
+                timestamps_Encoding2=float(ts_row.timestamps_Encoding2),
+                timestamps_Encoding2_end=float(ts_row.timestamps_Encoding2_end),
+                timestamps_Maintenance=float(ts_row.timestamps_Maintenance),
+                timestamps_Probe=float(ts_row.timestamps_Probe),
+                timestamps_Response=float(ts_row.timestamps_Response),
+                response_accuracy=int(beh_row.acc),
+                probe_in_out=int(beh_row.probe_validity),
+                first_cat=int(beh_row.first_cat),
+                second_cat=int(beh_row.second_cat),
+                probe_cat=int(beh_row.probe_cat),
+            )
+
+        return nwbfile

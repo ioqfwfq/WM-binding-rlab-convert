@@ -1,0 +1,21 @@
+# Session metadata template
+# Copy to your session folder (e.g. D:/sandbox/P111CS/metadata.yml) and fill in.
+# Run: python examples/wm_binding_conversion.py --metadata-file /path/to/metadata.yml
+
+subject_id: "PXXXCS"
+session_id: "PXXXCS"
+age: "P30Y"                  # ISO 8601 format (e.g. P30Y = 30 years old)
+sex: "F"                     # M or F
+session_description: "Working memory binding task"
+experimenter: ["Your Name"]
+lab: "Your Lab Name"
+institution: "Your Institution"
+notes: "The session start time has been set to Jan 1st of the recording year to avoid disclosure of protected health information (PHI)."
+related_publications: []     # e.g. ["doi: 10.1038/s41597-024-02943-8"]
+keywords: ["working memory", "binding", "single neuron", "human", "intracranial"]
+
+# Paths — relative to this file's directory, or absolute
+behavior_file: "PXXXCS_behfile.csv"
+events_raw_file: "../events/PXXXCS/eventsRaw.mat"
+brain_area_file: "../events/PXXXCS/brainArea.mat"
+sort_dir: "../sorted/PXXXCS"

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rlab_conversion"
+version = "0.1.0"
+dependencies = [
+    "pynwb",
+    "pyyaml",
+    "python-dateutil",
+    "numpy",
+    "pandas",
+    "pymatreader",
+    "scipy",
+]
