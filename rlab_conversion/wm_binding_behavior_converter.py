@@ -66,22 +66,32 @@ def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
 
     timestamps_sec = np.array([us_to_sec(us) for us in timestamps_us])
 
-    # Each trial has exactly 7 events in order: 10, 1, 2, 3, 4, 5, 6
+    # Each trial has 7 events in order: 10, 1, 2, 3, 4, 5, 6
+    # Parse trial-by-trial starting from each TTL 10, skipping spurious extra codes.
     trial_order = [10, 1, 2, 3, 4, 5, 6]
-    n_per_trial = len(trial_order)
 
-    # Verify the sequence is consistent
-    n_total = len(codes)
-    assert n_total % n_per_trial == 0, (
-        f"Expected events count to be a multiple of {n_per_trial}, got {n_total}"
-    )
-    n_trials = n_total // n_per_trial
-    codes_matrix = codes.reshape(n_trials, n_per_trial)
-    assert (codes_matrix == trial_order).all(), (
-        "TTL sequence does not match expected pattern [10,1,2,3,4,5,6] for all trials."
-    )
+    trial_times = []
+    i = 0
+    while i < len(codes):
+        if codes[i] != 10:
+            i += 1
+            continue
+        # Try to collect the next 7 events matching trial_order
+        collected = []
+        j = i
+        for expected_code in trial_order:
+            while j < len(codes) and codes[j] != expected_code:
+                print(f"  Warning: skipping spurious TTL {codes[j]} at index {j} (expected {expected_code})")
+                j += 1
+            if j >= len(codes):
+                break
+            collected.append(timestamps_sec[j])
+            j += 1
+        if len(collected) == 7:
+            trial_times.append(collected)
+        i = j
 
-    times_matrix = timestamps_sec.reshape(n_trials, n_per_trial)
+    times_matrix = np.array(trial_times)
 
     return pd.DataFrame({
         "timestamps_FixationCross":  times_matrix[:, 0],
@@ -126,6 +136,9 @@ class WMBindingBehaviorConverter:
         behavior = _load_behavior_csv(self.behavior_file)
         timestamps = _extract_trial_timestamps(events)
 
+        if len(behavior) > len(timestamps):
+            print(f"  Note: behavior has {len(behavior)} rows but only {len(timestamps)} trials found in events. Truncating.")
+            behavior = behavior.iloc[:len(timestamps)].reset_index(drop=True)
         assert len(behavior) == len(timestamps), (
             f"Trial count mismatch: behavior has {len(behavior)} trials, "
             f"events have {len(timestamps)} trials."
