@@ -161,12 +161,22 @@ class WMBindingBehaviorConverter:
         nwbfile.add_trial_column("timestamps_Maintenance",    "Maintenance period onset (seconds)")
         nwbfile.add_trial_column("timestamps_Probe",          "Probe stimulus onset (seconds)")
         nwbfile.add_trial_column("timestamps_Response",       "Response onset (seconds)")
-        nwbfile.add_trial_column("response_accuracy",         "1 = correct, 0 = incorrect")
-        nwbfile.add_trial_column("probe_in_out",              "1 = probe was in memory set, 0 = not in set")
+        nwbfile.add_trial_column("response_accuracy",  "1 = correct, 0 = incorrect")
+        nwbfile.add_trial_column("response_key",       "Key pressed by subject (numeric code)")
+        nwbfile.add_trial_column("correct_answer",     "Correct answer key for this trial (numeric code)")
+        nwbfile.add_trial_column("rt",                 "Reaction time recorded by task script (seconds)")
+        nwbfile.add_trial_column("rt_sliding_mean",    "Sliding mean of reaction time (seconds)")
+        nwbfile.add_trial_column("probe_in_out",       "1 = probe was in memory set, 0 = not in set")
+        nwbfile.add_trial_column("t_pre_stim",         "Pre-stimulus interval duration (seconds)")
+        nwbfile.add_trial_column("t_delay1",           "Delay 1 duration (seconds)")
+        nwbfile.add_trial_column("t_delay2",           "Delay 2 duration (seconds)")
         # Binding-specific columns
-        nwbfile.add_trial_column("first_cat",   "Category of encoding stimulus 1")
-        nwbfile.add_trial_column("second_cat",  "Category of encoding stimulus 2")
-        nwbfile.add_trial_column("probe_cat",   "Category of the probe stimulus")
+        nwbfile.add_trial_column("first_cat",    "Category of encoding stimulus 1")
+        nwbfile.add_trial_column("second_cat",   "Category of encoding stimulus 2")
+        nwbfile.add_trial_column("probe_cat",    "Category of the probe stimulus")
+        nwbfile.add_trial_column("first_num",    "Stimulus index within category for encoding stimulus 1")
+        nwbfile.add_trial_column("second_num",   "Stimulus index within category for encoding stimulus 2")
+        nwbfile.add_trial_column("probe_num",    "Stimulus index within category for probe stimulus")
 
         for i, (beh_row, ts_row) in enumerate(zip(behavior.itertuples(), timestamps.itertuples())):
             nwbfile.add_trial(
@@ -185,10 +195,20 @@ class WMBindingBehaviorConverter:
                 timestamps_Probe=float(ts_row.timestamps_Probe),
                 timestamps_Response=float(ts_row.timestamps_Response),
                 response_accuracy=int(beh_row.acc),
+                response_key=float(beh_row.key),
+                correct_answer=float(beh_row.correct_answer),
+                rt=float(beh_row.rt),
+                rt_sliding_mean=float(beh_row.rt_sliding_mean),
                 probe_in_out=int(beh_row.probe_validity),
+                t_pre_stim=float(beh_row.t_pre_stim),
+                t_delay1=float(beh_row.t_delay1),
+                t_delay2=float(beh_row.t_delay2),
                 first_cat=int(beh_row.first_cat),
                 second_cat=int(beh_row.second_cat),
                 probe_cat=int(beh_row.probe_cat),
+                first_num=int(beh_row.first_num),
+                second_num=int(beh_row.second_num),
+                probe_num=float(beh_row.probe_num),
             )
 
         return nwbfile
