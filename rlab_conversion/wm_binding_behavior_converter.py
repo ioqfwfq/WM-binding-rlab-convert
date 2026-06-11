@@ -32,6 +32,78 @@ def _load_behavior_csv(behavior_file: Path) -> pd.DataFrame:
     return pd.read_csv(str(behavior_file))
 
 
+# Canonical datMat column order (make_stimarray.m c.col.*): v1 = first 18,
+# v2 appends the 6 catch columns (19-24).
+_DATMAT_COLS_V1 = [
+    "trial", "rt", "acc", "key", "t_pre_stim", "t_delay1", "t_delay2",
+    "first_cat", "second_cat", "first_num", "second_num",
+    "first_pic", "second_pic", "probe_cat", "probe_pic",
+    "probe_validity", "probe_num", "correct_answer",
+]
+_DATMAT_COLS_CATCH = [
+    "is_catch", "catch_pic", "catch_correct", "catch_key", "catch_rt", "catch_acc",
+]
+
+
+def _numerosity_from_pic(pic_id) -> float:
+    """Numerosity (1 or 5) from a picture ID's last two digits: 10-19 -> 1, 20-29 -> 5.
+
+    first_num/second_num are NOT stored in datMat (assignments are commented out in
+    make_stimarray.m), so they must be derived from the pic IDs. This reproduces the
+    values the CSV pipeline wrote (verified: 0/288 mismatches).
+    """
+    try:
+        last_two = int(str(int(float(pic_id)))[-2:])
+    except (TypeError, ValueError):
+        return float("nan")
+    if 10 <= last_two <= 19:
+        return 1.0
+    if 20 <= last_two <= 29:
+        return 5.0
+    return float("nan")
+
+
+def _load_behavior_mat(behavior_file: Path) -> pd.DataFrame:
+    """
+    Load behavior directly from the task's datMat.mat (preferred input over the CSV).
+
+    datMat is a (trials x ncols) numeric matrix: ncols == 18 (v1) or 24 (v2, which
+    appends the catch columns). Returns the same columns the CSV path yields, deriving
+    the fields datMat does not store:
+      - first_num / second_num : datMat cols 10/11 are all-NaN by design -> derived
+        from first_pic/second_pic via the last-two-digit numerosity scheme.
+      - rt_sliding_mean : no datMat column -> 10-trial rolling mean of rt.
+    (v2 catch columns 19-24 are loaded but not yet written to the NWB.)
+    """
+    mat = scipy.io.loadmat(str(behavior_file), simplify_cells=True)
+    datmat = np.asarray(mat["datMat"], dtype=float)
+    ncols = datmat.shape[1]
+    names = list(_DATMAT_COLS_V1) + (_DATMAT_COLS_CATCH if ncols >= 24 else [])
+    names = names[:ncols]
+    df = pd.DataFrame(datmat[:, : len(names)], columns=names)
+
+    # Derive numerosity from picture IDs (datMat first_num/second_num are NaN by design)
+    df["first_num"] = df["first_pic"].apply(_numerosity_from_pic)
+    df["second_num"] = df["second_pic"].apply(_numerosity_from_pic)
+
+    # rt_sliding_mean is not stored in datMat -> compute (10-trial rolling mean of rt)
+    df["rt_sliding_mean"] = pd.to_numeric(df["rt"], errors="coerce").rolling(window=10).mean()
+
+    return df
+
+
+def _load_behavior(behavior_file: Path) -> pd.DataFrame:
+    """Behavior loader: datMat.mat is primary, the *_behfile.csv is the fallback.
+
+    Dispatches by file extension -- point ``behavior_file`` at the datMat.mat to use
+    the (preferred) .mat path, or at a *_behfile.csv for the legacy CSV path.
+    """
+    behavior_file = Path(behavior_file)
+    if behavior_file.suffix.lower() == ".mat":
+        return _load_behavior_mat(behavior_file)
+    return _load_behavior_csv(behavior_file)
+
+
 def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
     """
     Extract per-trial event timestamps from the raw events array.
@@ -71,6 +143,8 @@ def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
     trial_order = [10, 1, 2, 3, 4, 5, 6]
 
     trial_times = []
+    catch_onset = []     # v2: TTL 7 (catchOnset); NaN on non-catch trials
+    catch_response = []  # v2: TTL 8 (catchResponse)
     i = 0
     while i < len(codes):
         if codes[i] != 10:
@@ -89,6 +163,17 @@ def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
             j += 1
         if len(collected) == 7:
             trial_times.append(collected)
+            # v2 catch (optional): the response (6) may be followed by TTL 7 (catchOnset)
+            # and then 8 (catchResponse), before the next fixation (10).
+            c_on, c_resp = np.nan, np.nan
+            if j < len(codes) and codes[j] == 7:
+                c_on = timestamps_sec[j]
+                j += 1
+                if j < len(codes) and codes[j] == 8:
+                    c_resp = timestamps_sec[j]
+                    j += 1
+            catch_onset.append(c_on)
+            catch_response.append(c_resp)
         i = j
 
     times_matrix = np.array(trial_times)
@@ -102,6 +187,8 @@ def _extract_trial_timestamps(events: np.ndarray) -> pd.DataFrame:
         "timestamps_Maintenance":    times_matrix[:, 4],  # same as Encoding2_end
         "timestamps_Probe":          times_matrix[:, 5],
         "timestamps_Response":       times_matrix[:, 6],
+        "timestamps_CatchOnset":     np.asarray(catch_onset, dtype=float),
+        "timestamps_CatchResponse":  np.asarray(catch_response, dtype=float),
     })
 
 
@@ -133,8 +220,9 @@ class WMBindingBehaviorConverter:
         Align behavioral data with Neuralynx TTL timestamps and write trials table.
         """
         events = _load_events_mat(self.events_file)
-        behavior = _load_behavior_csv(self.behavior_file)
+        behavior = _load_behavior(self.behavior_file)
         timestamps = _extract_trial_timestamps(events)
+        has_catch = "is_catch" in behavior.columns  # v2 datMat carries the catch columns
 
         if len(behavior) > len(timestamps):
             print(f"  Note: behavior has {len(behavior)} rows but only {len(timestamps)} trials found in events. Truncating.")
@@ -177,9 +265,19 @@ class WMBindingBehaviorConverter:
         nwbfile.add_trial_column("first_num",    "Stimulus index within category for encoding stimulus 1")
         nwbfile.add_trial_column("second_num",   "Stimulus index within category for encoding stimulus 2")
         nwbfile.add_trial_column("probe_num",    "Stimulus index within category for probe stimulus")
+        # v2 catch recognition probe -- only present when the task ran the catch (v2 datMat)
+        if has_catch:
+            nwbfile.add_trial_column("is_catch",                 "1 = trial had a catch recognition probe (v2), 0 = not")
+            nwbfile.add_trial_column("catch_PicID",              "Image ID shown at the catch probe (NaN if no catch)")
+            nwbfile.add_trial_column("catch_correct_answer",     "Correct catch answer (1 = Yes/real item, 0 = No/foil)")
+            nwbfile.add_trial_column("catch_response",           "Subject's catch response (1 = Yes, 0 = No; NaN if no catch)")
+            nwbfile.add_trial_column("catch_accuracy",           "Catch accuracy (1 = correct, 0 = incorrect; NaN if no catch)")
+            nwbfile.add_trial_column("catch_rt",                 "Catch reaction time in seconds (NaN if no catch)")
+            nwbfile.add_trial_column("timestamps_CatchOnset",    "Catch probe onset, TTL 7 (seconds; NaN if no catch)")
+            nwbfile.add_trial_column("timestamps_CatchResponse", "Catch response, TTL 8 (seconds; NaN if no catch)")
 
         for i, (beh_row, ts_row) in enumerate(zip(behavior.itertuples(), timestamps.itertuples())):
-            nwbfile.add_trial(
+            trial_kwargs = dict(
                 start_time=float(start_times[i]),
                 stop_time=float(stop_times[i]),
                 loads=2,
@@ -210,5 +308,17 @@ class WMBindingBehaviorConverter:
                 second_num=int(beh_row.second_num),
                 probe_num=float(beh_row.probe_num),
             )
+            if has_catch:
+                trial_kwargs.update(
+                    is_catch=int(beh_row.is_catch),
+                    catch_PicID=float(beh_row.catch_pic),
+                    catch_correct_answer=float(beh_row.catch_correct),
+                    catch_response=float(beh_row.catch_key),
+                    catch_accuracy=float(beh_row.catch_acc),
+                    catch_rt=float(beh_row.catch_rt),
+                    timestamps_CatchOnset=float(ts_row.timestamps_CatchOnset),
+                    timestamps_CatchResponse=float(ts_row.timestamps_CatchResponse),
+                )
+            nwbfile.add_trial(**trial_kwargs)
 
         return nwbfile

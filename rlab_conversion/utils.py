@@ -33,4 +33,7 @@ BRAIN_AREA_CODES = {
     30: "LHH",     # Left Hippocampal Head
     32: "LHB",     # Left Hippocampal Body
     34: "LHT",     # Left Hippocampal Tail
+    29: "RHH",     # Right Hippocampal Head
+    31: "RHB",     # Right Hippocampal Body
+    33: "RHT",     # Right Hippocampal Tail
 }
